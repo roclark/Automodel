@@ -268,6 +268,9 @@ class ColumnMappedTextInstructionDataset(Dataset):
         streaming: bool = False,
         answer_only_loss_mask: bool = True,
         start_of_turn_token: Optional[str] = None,
+        max_seq_len: Optional[int] = None,
+        pad_token_id: Optional[int] = None,
+        pad_seq_len_divisible: Optional[int] = None,
     ) -> None:
         """
         Initialize the dataset.
@@ -280,6 +283,10 @@ class ColumnMappedTextInstructionDataset(Dataset):
             streaming: Whether to load the dataset in streaming mode.
             answer_only_loss_mask: Whether to compute the loss mask only on the answer tokens.
             start_of_turn_token: The token to use to indicate the start of a turn.
+            max_seq_len: Maximum sequence length to pad to. If None, no padding is applied.
+            pad_token_id: The token ID to use for padding. If None and max_seq_len is set, 
+                will use tokenizer.pad_token_id or the last token of the sequence.
+            pad_seq_len_divisible: If set, ensures padded sequence length is divisible by this value.
         """
 
         if _has_chat_template(tokenizer):
@@ -315,6 +322,11 @@ class ColumnMappedTextInstructionDataset(Dataset):
 
         self.answer_only_loss_mask = answer_only_loss_mask
         self.start_of_turn_token = start_of_turn_token
+
+        # Padding configuration
+        self.max_seq_len = max_seq_len
+        self.pad_token_id = pad_token_id
+        self.pad_seq_len_divisible = pad_seq_len_divisible
 
     def __len__(self) -> int:  # noqa: D401
         """
@@ -397,8 +409,71 @@ class ColumnMappedTextInstructionDataset(Dataset):
         answer = sample[ColumnTypes.Answer.value]
 
         if _has_chat_template(self.tokenizer):
-            return _apply_tokenizer_with_chat_template(
+            result = _apply_tokenizer_with_chat_template(
                 self.tokenizer, context, question, answer, self.start_of_turn_token, self.answer_only_loss_mask
             )
+        else:
+            result = _apply_tokenizer_plain(self.tokenizer, context, question, answer, self.answer_only_loss_mask)
 
-        return _apply_tokenizer_plain(self.tokenizer, context, question, answer, self.answer_only_loss_mask)
+        # Apply padding if configured
+        if self.max_seq_len is not None or self.pad_seq_len_divisible is not None:
+            # Pad input_ids
+            original_input_len = len(result["input_ids"])
+            result["input_ids"] = self._pad_sequence(result["input_ids"])
+
+            # Pad labels
+            result["labels"] = self._pad_sequence(result["labels"])
+
+            # Pad loss_mask with zeros for padding tokens
+            padded_input_len = len(result["input_ids"])
+            padding_length = padded_input_len - original_input_len
+            result["loss_mask"] = result["loss_mask"] + [0] * padding_length
+
+        return result
+
+    def _pad_sequence(self, sequence: List[int], target_length: Optional[int] = None) -> List[int]:
+        """
+        Pad a sequence to a target length using the configured pad token.
+
+        Args:
+            sequence: The sequence to pad.
+            target_length: Target length to pad to. If None, uses self.max_seq_len.
+
+        Returns:
+            The padded sequence.
+        """
+        current_length = len(sequence)
+
+        if target_length is None:
+            target_length = self.max_seq_len
+
+        # If no max_seq_len but we have pad_seq_len_divisible, use current length as base
+        if target_length is None and self.pad_seq_len_divisible is not None:
+            target_length = current_length
+
+        # If still no target length, return sequence as-is
+        if target_length is None:
+            return sequence
+
+        # Apply divisible padding if configured
+        if self.pad_seq_len_divisible:
+            target_length = ((target_length + self.pad_seq_len_divisible - 1) // 
+                           self.pad_seq_len_divisible * self.pad_seq_len_divisible)
+
+        # If sequence is already long enough, return as-is
+        if current_length >= target_length:
+            return sequence
+
+        # Determine pad token
+        pad_token = self.pad_token_id
+        if pad_token is None:
+            pad_token = getattr(self.tokenizer, 'pad_token_id', None)
+        if pad_token is None and sequence:
+            # Fallback to last token in sequence
+            pad_token = sequence[-1]
+        if pad_token is None:
+            # Final fallback - use 0
+            pad_token = 0
+
+        padding_length = target_length - current_length
+        return sequence + [pad_token] * padding_length
